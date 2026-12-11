@@ -1,0 +1,10 @@
+{
+  "interruption_events": 2,
+  "stale_results_discarded": 3,
+  "recovery_success_events": 1,
+  "interruption_to_client_stop_ms": {
+    "n": 0,
+    "p50": null,
+    "p95": null
+  }
+}
