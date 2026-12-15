@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { reportClientMetric, syncServerClock } from "../lib/playbackMetrics.js";
 
-const API_BASE = import.meta.env.VITE_TOKEN_SERVER_URL || "http://localhost:8000";
+const API_BASE = (import.meta.env.VITE_TOKEN_SERVER_URL || "http://localhost:8000").replace(/\/+$/, "");
 const WS_URL = API_BASE.replace(/^http/, "ws") + "/ws/voice";
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
 
 export function useVoiceSession() {
   const [state, setState] = useState("connecting");
@@ -13,37 +22,98 @@ export function useVoiceSession() {
   const wsRef = useRef(null);
   const stateRef = useRef("connecting");
   const mutedRef = useRef(false);
+  const streamRef = useRef(null);
+  const recognitionRef = useRef(null);
   const audioQueueRef = useRef([]);
   const currentAudioRef = useRef(null);
+  const speakingSpeechRef = useRef(false);
+  const lastSpokenEndRef = useRef(0);
+  const userBargeInRef = useRef(false);
   const activeTurnRef = useRef(null);
   const playbackStartedTurnRef = useRef(null);
+  const activeGenRef = useRef(0);
 
   stateRef.current = state;
   mutedRef.current = muted;
 
   const stopPlayback = useCallback((reason = "client_playback_stopped") => {
     audioQueueRef.current = [];
+    let stopped = false;
+
+    if (
+      "speechSynthesis" in window &&
+      (window.speechSynthesis.speaking || window.speechSynthesis.pending || speakingSpeechRef.current)
+    ) {
+      window.speechSynthesis.cancel();
+      speakingSpeechRef.current = false;
+      lastSpokenEndRef.current = performance.now();
+      stopped = true;
+    }
+
     const audio = currentAudioRef.current;
     if (audio) {
       audio.onended = null;
       audio.pause();
       if (audio.src) URL.revokeObjectURL(audio.src);
       currentAudioRef.current = null;
-      if (activeTurnRef.current) {
-        reportClientMetric(reason, activeTurnRef.current);
-      }
+      lastSpokenEndRef.current = performance.now();
+      stopped = true;
+    }
+
+    if (stopped && activeTurnRef.current) {
+      reportClientMetric(reason, activeTurnRef.current);
     }
   }, []);
 
   const playNext = useCallback(() => {
-    if (currentAudioRef.current || audioQueueRef.current.length === 0) return;
+    if (currentAudioRef.current || speakingSpeechRef.current || audioQueueRef.current.length === 0) return;
 
     const item = audioQueueRef.current.shift();
+    if (item.generation && item.generation < activeGenRef.current) {
+      playNext();
+      return;
+    }
+
     activeTurnRef.current = {
       turn_id: item.turn_id,
       generation: item.generation,
       speech_id: item.speech_id,
     };
+
+    if (item.kind === "text") {
+      if (!("speechSynthesis" in window)) {
+        playNext();
+        return;
+      }
+      const utter = new SpeechSynthesisUtterance(item.text);
+      utter.rate = 1.08;
+      speakingSpeechRef.current = true;
+
+      utter.onstart = () => {
+        if (playbackStartedTurnRef.current !== item.turn_id) {
+          playbackStartedTurnRef.current = item.turn_id;
+          reportClientMetric("client_playback_started", activeTurnRef.current);
+        }
+      };
+
+      utter.onend = () => {
+        speakingSpeechRef.current = false;
+        lastSpokenEndRef.current = performance.now();
+        if (audioQueueRef.current.length === 0 && activeTurnRef.current) {
+          reportClientMetric("client_playback_ended", activeTurnRef.current);
+        }
+        playNext();
+      };
+
+      utter.onerror = () => {
+        speakingSpeechRef.current = false;
+        lastSpokenEndRef.current = performance.now();
+        playNext();
+      };
+
+      window.speechSynthesis.speak(utter);
+      return;
+    }
 
     const bytes = Uint8Array.from(atob(item.data), (c) => c.charCodeAt(0));
     const url = URL.createObjectURL(new Blob([bytes], { type: item.mime || "audio/mpeg" }));
@@ -60,6 +130,7 @@ export function useVoiceSession() {
     audio.onended = () => {
       URL.revokeObjectURL(url);
       currentAudioRef.current = null;
+      lastSpokenEndRef.current = performance.now();
       if (audioQueueRef.current.length === 0 && activeTurnRef.current) {
         reportClientMetric("client_playback_ended", activeTurnRef.current);
       }
@@ -72,60 +143,126 @@ export function useVoiceSession() {
     });
   }, []);
 
+  const triggerBargeIn = useCallback(() => {
+    userBargeInRef.current = true;
+    activeGenRef.current += 1;
+    stopPlayback();
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "barge_in" }));
+    }
+  }, [stopPlayback]);
+
   const sendText = useCallback(
     (text) => {
       const clean = text.trim();
       if (!clean || wsRef.current?.readyState !== WebSocket.OPEN) return;
-      if (stateRef.current === "speaking" || stateRef.current === "thinking") {
-        stopPlayback();
-        wsRef.current.send(JSON.stringify({ type: "barge_in" }));
+      if (stateRef.current === "speaking" || stateRef.current === "thinking" || speakingSpeechRef.current) {
+        triggerBargeIn();
       }
+      userBargeInRef.current = false;
       wsRef.current.send(JSON.stringify({ type: "transcript", text: clean }));
     },
-    [stopPlayback]
+    [triggerBargeIn]
   );
 
+  const toggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      mutedRef.current = next;
+
+      if (streamRef.current) {
+        streamRef.current.getAudioTracks().forEach((track) => {
+          track.enabled = !next;
+        });
+      }
+
+      if (next) {
+        try {
+          recognitionRef.current?.stop();
+        } catch {}
+      } else {
+        userBargeInRef.current = false;
+        lastSpokenEndRef.current = 0;
+        try {
+          recognitionRef.current?.start();
+        } catch {}
+      }
+
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
+    let closed = false;
+    let reconnectTimer = null;
+    let backoffMs = 400;
+
     syncServerClock();
     const clockTimer = setInterval(syncServerClock, 30000);
 
-    const ws = new WebSocket(WS_URL);
-    wsRef.current = ws;
+    const connect = () => {
+      if (closed) return;
+      fetch(`${API_BASE}/health`).catch(() => {});
 
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "ready") {
-        setProvider(msg.provider);
-      } else if (msg.type === "state") {
-        setState(msg.state);
-      } else if (msg.type === "interrupt_ack") {
-        stopPlayback();
-      } else if (msg.type === "transcript") {
-        setMessages((prev) => {
-          const id = `${msg.role}-${msg.turn_id}`;
-          const next = { id, speaker: msg.role === "user" ? "You" : "AI", text: msg.text };
-          const idx = prev.findIndex((m) => m.id === id);
-          if (idx === -1) return [...prev, next];
-          const copy = [...prev];
-          copy[idx] = next;
-          return copy;
-        });
-      } else if (msg.type === "audio") {
-        audioQueueRef.current.push(msg);
-        playNext();
-      }
+      const ws = new WebSocket(WS_URL);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        backoffMs = 400;
+      };
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "ready") {
+          setProvider(msg.provider);
+        } else if (msg.type === "state") {
+          setState(msg.state);
+          if (msg.state === "listening" && !window.speechSynthesis?.speaking) {
+            speakingSpeechRef.current = false;
+          }
+        } else if (msg.type === "interrupt_ack") {
+          activeGenRef.current = Math.max(activeGenRef.current, msg.generation || 0);
+          stopPlayback();
+        } else if (msg.type === "transcript") {
+          setMessages((prev) => {
+            const id = `${msg.role}-${msg.turn_id}`;
+            const next = { id, speaker: msg.role === "user" ? "You" : "AI", text: msg.text };
+            const idx = prev.findIndex((m) => m.id === id);
+            if (idx === -1) return [...prev, next];
+            const copy = [...prev];
+            copy[idx] = next;
+            return copy;
+          });
+        } else if (msg.type === "speak_text") {
+          activeGenRef.current = Math.max(activeGenRef.current, msg.generation || 0);
+          audioQueueRef.current.push({ ...msg, kind: "text" });
+          playNext();
+        } else if (msg.type === "audio") {
+          activeGenRef.current = Math.max(activeGenRef.current, msg.generation || 0);
+          audioQueueRef.current.push({ ...msg, kind: "audio" });
+          playNext();
+        }
+      };
+
+      ws.onclose = () => {
+        if (closed) return;
+        setState("connecting");
+        reconnectTimer = setTimeout(connect, backoffMs);
+        backoffMs = Math.min(backoffMs * 2, 5000);
+      };
     };
 
-    ws.onclose = () => setState("connecting");
+    connect();
 
     return () => {
+      closed = true;
       clearInterval(clockTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       stopPlayback();
-      ws.close();
+      wsRef.current?.close();
     };
   }, [playNext, stopPlayback]);
 
-  // Microphone VAD + Barge-in + STT capture
   useEffect(() => {
     if (!provider) return;
     let cancelled = false;
@@ -138,13 +275,23 @@ export function useVoiceSession() {
 
     async function initMic() {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
         if (cancelled) return;
+        streamRef.current = stream;
+        stream.getAudioTracks().forEach((track) => {
+          track.enabled = !mutedRef.current;
+        });
 
         audioCtx = new AudioContext();
         const source = audioCtx.createMediaStreamSource(stream);
         const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 512;
+        analyser.fftSize = 256;
         source.connect(analyser);
         const data = new Uint8Array(analyser.frequencyBinCount);
 
@@ -152,31 +299,52 @@ export function useVoiceSession() {
         let lastVoiceTs = 0;
         let recording = false;
 
-        const useGroq = provider.stt === "Groq Whisper";
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        const useBrowserSR = Boolean(SR);
+        const useGroqFallback = !useBrowserSR && Boolean(provider.stt);
 
-        if (!useGroq) {
-          const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-          if (SR) {
-            recognition = new SR();
-            recognition.continuous = true;
-            recognition.interimResults = true;
-            recognition.lang = "en-US";
-            recognition.onresult = (e) => {
-              if (mutedRef.current) return;
-              for (let i = e.resultIndex; i < e.results.length; i++) {
-                if (e.results[i].isFinal) {
-                  const text = e.results[i][0].transcript.trim();
-                  if (text && wsRef.current?.readyState === WebSocket.OPEN) {
-                    wsRef.current.send(JSON.stringify({ type: "transcript", text }));
-                  }
-                }
+        if (useBrowserSR) {
+          recognition = new SR();
+          recognitionRef.current = recognition;
+          recognition.continuous = true;
+          recognition.interimResults = true;
+          recognition.lang = "en-US";
+
+          recognition.onresult = (e) => {
+            if (mutedRef.current) return;
+
+            const synthActive =
+              "speechSynthesis" in window ? window.speechSynthesis.speaking : speakingSpeechRef.current;
+            const isPlayingAudio = (speakingSpeechRef.current && synthActive) || Boolean(currentAudioRef.current);
+            const inNaturalTailCooldown =
+              !userBargeInRef.current && performance.now() - lastSpokenEndRef.current < 180;
+
+            if (isPlayingAudio || inNaturalTailCooldown) return;
+
+            for (let i = e.resultIndex; i < e.results.length; i++) {
+              const transcript = e.results[i][0].transcript.trim();
+              if (!transcript) continue;
+
+              if (stateRef.current === "thinking") {
+                triggerBargeIn();
               }
-            };
-            recognition.onend = () => {
-              if (!cancelled) {
-                try { recognition.start(); } catch {}
+
+              if (e.results[i].isFinal && wsRef.current?.readyState === WebSocket.OPEN) {
+                userBargeInRef.current = false;
+                wsRef.current.send(JSON.stringify({ type: "transcript", text: transcript }));
               }
-            };
+            }
+          };
+
+          recognition.onend = () => {
+            if (!cancelled && !mutedRef.current) {
+              try {
+                recognition.start();
+              } catch {}
+            }
+          };
+
+          if (!mutedRef.current) {
             recognition.start();
           }
         }
@@ -191,28 +359,30 @@ export function useVoiceSession() {
           }
           const rms = Math.sqrt(sum / data.length);
           const now = performance.now();
+          const isAssistantActive =
+            stateRef.current === "speaking" ||
+            stateRef.current === "thinking" ||
+            speakingSpeechRef.current ||
+            Boolean(currentAudioRef.current);
 
-          if (!mutedRef.current && rms > 0.08) {
+          const threshold = isAssistantActive ? 0.105 : 0.065;
+
+          if (!mutedRef.current && rms > threshold) {
             loudFrames++;
             lastVoiceTs = now;
 
-            // Instant barge-in after ~3 frames (~50ms) of speech while assistant is active
-            if (loudFrames === 5 && (stateRef.current === "speaking" || stateRef.current === "thinking")) {
-              stopPlayback();
-              if (wsRef.current?.readyState === WebSocket.OPEN) {
-                wsRef.current.send(JSON.stringify({ type: "barge_in" }));
-              }
+            if (loudFrames === 4 && isAssistantActive) {
+              triggerBargeIn();
             }
 
-            if (useGroq && !recording && loudFrames >= 2) {
+            if (useGroqFallback && !recording && loudFrames >= 2) {
               chunks = [];
               recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
               recorder.ondataavailable = (e) => e.data.size > 0 && chunks.push(e.data);
               recorder.onstop = async () => {
                 const blob = new Blob(chunks, { type: "audio/webm" });
-                if (blob.size < 1000 || wsRef.current?.readyState !== WebSocket.OPEN) return;
-                const buf = await blob.arrayBuffer();
-                const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
+                if (blob.size < 800 || wsRef.current?.readyState !== WebSocket.OPEN) return;
+                const b64 = arrayBufferToBase64(await blob.arrayBuffer());
                 wsRef.current.send(JSON.stringify({ type: "audio", mime: "audio/webm", data: b64 }));
               };
               recorder.start();
@@ -220,7 +390,7 @@ export function useVoiceSession() {
             }
           } else {
             loudFrames = 0;
-            if (useGroq && recording && now - lastVoiceTs > 650) {
+            if (useGroqFallback && recording && now - lastVoiceTs > 280) {
               recording = false;
               recorder?.stop();
             }
@@ -230,28 +400,30 @@ export function useVoiceSession() {
         };
 
         rafId = requestAnimationFrame(monitor);
-      } catch {
-        // Mic permission denied; text input fallback remains usable
-      }
+      } catch {}
     }
 
     initMic();
     return () => {
       cancelled = true;
+      recognitionRef.current = null;
+      streamRef.current = null;
       if (rafId) cancelAnimationFrame(rafId);
-      try { recognition?.stop(); } catch {}
+      try {
+        recognition?.stop();
+      } catch {}
       if (recorder?.state === "recording") recorder.stop();
       audioCtx?.close();
       stream?.getTracks().forEach((t) => t.stop());
     };
-  }, [provider, stopPlayback]);
+  }, [provider, triggerBargeIn]);
 
   return {
     state,
     messages,
     muted,
     provider,
-    toggleMute: () => setMuted((m) => !m),
+    toggleMute,
     sendText,
   };
 }

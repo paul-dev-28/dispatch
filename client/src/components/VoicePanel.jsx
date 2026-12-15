@@ -4,7 +4,7 @@ import StatusBoard from "./StatusBoard.jsx";
 const STATE_COPY = {
   connecting: { title: "Connecting", subtitle: "Opening voice socket" },
   listening: { title: "Listening", subtitle: "Ready to hear you" },
-  thinking: { title: "Thinking", subtitle: "Running tools & reasoning" },
+  thinking: { title: "Thinking", subtitle: "Generating response" },
   speaking: { title: "Speaking", subtitle: "Playing response (speak anytime to interrupt)" },
 };
 
@@ -55,7 +55,9 @@ export default function VoicePanel({ session }) {
     <div className="chat-layout">
       <div className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 ? (
-          <div className="chat-empty">Try: "Check the status of part 9911" and interrupt mid-lookup.</div>
+          <div className="chat-empty">
+            Ask anything—e.g. "What is the capital of India?"—and interrupt anytime with "Sorry, I meant USA."
+          </div>
         ) : (
           messages.map((m) => (
             <div key={m.id} className={`message-row ${m.speaker === "You" ? "from-user" : "from-ai"}`}>
@@ -88,7 +90,7 @@ export default function VoicePanel({ session }) {
             type="text"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder="Or type a command / interruption..."
+            placeholder="Or type a question / interruption..."
             style={{
               flex: 1,
               padding: "9px 12px",

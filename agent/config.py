@@ -17,6 +17,7 @@ class Settings:
     gemini_api_key: str = _env("GEMINI_API_KEY") or _env("GOOGLE_API_KEY")
     groq_api_key: str = _env("GROQ_API_KEY")
     gemini_model: str = _env("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    tts_mode: str = _env("TTS_MODE", "client")
     tts_voice: str = _env("TTS_VOICE", "en-US-AndrewNeural")
     slow_tool_delay_s: float = float(_env("SIMULATED_TOOL_DELAY_S", "4.0"))
     fast_tool_delay_s: float = float(_env("FAST_TOOL_DELAY_S", "0.15"))
@@ -29,17 +30,19 @@ class Settings:
 
     @property
     def stt_provider(self) -> str:
-        return "Groq Whisper" if self.groq_api_key else "Browser Speech"
+        return "Browser Stream" if not self.groq_api_key else "Browser + Groq"
 
     def validate(self) -> None:
         if not self.gemini_api_key:
             raise RuntimeError("Missing GEMINI_API_KEY (or GOOGLE_API_KEY) in environment.")
 
     def public_info(self) -> dict:
+        tts_label = "Instant Voice" if self.tts_mode == "client" else "Edge-TTS"
         return {
-            "provider": "Gemini + Edge-TTS",
+            "provider": f"Gemini + {tts_label}",
             "model": self.gemini_model,
-            "speaker": self.tts_voice,
+            "speaker": "Local Neural" if self.tts_mode == "client" else self.tts_voice,
+            "tts_mode": self.tts_mode,
             "stt": self.stt_provider,
             "transport": "WebSocket",
         }

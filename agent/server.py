@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import json
+import os
 import time
 import uuid
 
@@ -15,7 +17,15 @@ from interruption import TurnGuard
 from logging_utils import LOG_PATH, log_event
 from pipeline import VoicePipeline
 
-app = FastAPI(title="Dispatch Voice Server")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        settings.validate()
+    yield
+
+
+app = FastAPI(title="Dispatch Voice Server", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
@@ -136,7 +146,7 @@ async def voice_ws(ws: WebSocket):
                 if active_task and not active_task.done():
                     guard.invalidate()
                     active_task.cancel()
-                active_task = asyncio.create_task(pipeline.handle_user_text(text, stt_delay_s=0.02))
+                active_task = asyncio.create_task(pipeline.handle_user_text(text, stt_delay_s=0.01))
 
             elif mtype == "audio":
                 b64 = msg.get("data") or ""
@@ -153,7 +163,7 @@ async def voice_ws(ws: WebSocket):
                         active_task.cancel()
                     active_task = asyncio.create_task(pipeline.handle_user_text(text, stt_delay_s=stt_delay))
 
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         if active_task and not active_task.done():
             active_task.cancel()
 

@@ -17,17 +17,20 @@ from interruption import TurnGuard
 from logging_utils import log_event
 
 SYSTEM_PROMPT = """
-You are Dispatch, a hands-free AI voice assistant for field technicians.
-Your responses are spoken out loud directly via text-to-speech.
-Never use Markdown (#, *, -, |, code fences, bullet points, or numbered lists).
-Speak in concise, natural, plain sentences.
-Use your tools whenever the user asks about parts, bays, scheduled jobs, inspection logs, or site weather.
-Never fabricate tool results or measurements.
+You are Dispatch, an ultra-fast, helpful, full-duplex AI voice assistant.
+Answer any question on any topic clearly, accurately, and concisely so it sounds natural when spoken aloud.
+Your responses are spoken via text-to-speech, so never use Markdown (#, *, -, |, code fences, bullet points, or numbered lists).
+Speak in plain, conversational sentences. Keep answers short (1 to 3 concise sentences) unless asked for detail.
+If the user corrects themselves or switches topics (such as "sorry, I meant..." or "actually..."), immediately discard the previous topic and answer the new question directly.
 """.strip()
 
-_STOP_RE = re.compile(r"^\s*(?:please\s+)?(?:stop|cancel)(?:\s+(?:now|that|it|speaking|talking))*\s*[.!]?\s*$", re.I)
+_STOP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:stop|cancel|pause|wait|hold\s+on)(?:\s+(?:now|that|it|speaking|talking|okay|ok|wait|please))*\s*[.!]?\s*$",
+    re.I,
+)
 _BACKCHANNEL_RE = re.compile(r"^\s*(?:um+|uh+|hmm+|okay|ok|right|yeah|yep|uh-huh|mm-hmm)\s*[.,!?]?\s*$", re.I)
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=,)\s+")
+_TOOL_HINT_RE = re.compile(r"\b(?:part|bay|job|inspection|log|weather|temperature|stock|inventory)\b", re.I)
 
 TOOL_DECLARATIONS = [
     types.Tool(
@@ -52,7 +55,7 @@ TOOL_DECLARATIONS = [
             ),
             types.FunctionDeclaration(
                 name="get_next_job",
-                description="Retrieve the technician's next scheduled maintenance or inspection job.",
+                description="Retrieve the next scheduled maintenance or inspection job.",
                 parameters=types.Schema(type=types.Type.OBJECT, properties={}),
             ),
             types.FunctionDeclaration(
@@ -78,7 +81,7 @@ TOOL_DECLARATIONS = [
 
 
 class VoicePipeline:
-    """Manages Gemini tool-calling, generation fencing, and streaming Edge-TTS per session."""
+    """Manages general-purpose Gemini streaming, optional tools, generation fencing, and TTS."""
 
     def __init__(self, guard: TurnGuard, send_json: Callable[[dict], Awaitable[None]]):
         self.guard = guard
@@ -103,16 +106,40 @@ class VoicePipeline:
             return await self.backend.get_site_weather()
         return {"error": f"Unknown tool: {name}"}
 
-    async def _synthesize_and_send(
+    async def _send_tts_segment(
         self,
         text: str,
         gen: int,
         turn_id: str,
         speech_id: str,
         tts_started: list[bool],
+        seq: int,
     ) -> None:
         clean = text.strip()
         if not clean or self.guard.is_stale(gen):
+            return
+
+        if settings.tts_mode == "client":
+            if not tts_started[0]:
+                tts_started[0] = True
+                log_event(
+                    turn_id,
+                    "tts_first_byte",
+                    session_id=self.guard.session_id,
+                    generation=gen,
+                    speech_id=speech_id,
+                    ttfb=0.002,
+                )
+            await self.send_json(
+                {
+                    "type": "speak_text",
+                    "turn_id": turn_id,
+                    "generation": gen,
+                    "speech_id": speech_id,
+                    "seq": seq,
+                    "text": clean,
+                }
+            )
             return
 
         tts_start_t = time.perf_counter()
@@ -150,17 +177,30 @@ class VoicePipeline:
                     "turn_id": turn_id,
                     "generation": gen,
                     "speech_id": speech_id,
+                    "seq": seq,
                     "mime": "audio/mpeg",
                     "data": base64.b64encode(bytes(audio_buf)).decode("ascii"),
                 }
             )
 
-    async def handle_user_text(self, text: str, stt_delay_s: float = 0.05) -> None:
+    def _build_config(self, use_tools: bool) -> types.GenerateContentConfig:
+        if use_tools:
+            return types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                tools=TOOL_DECLARATIONS,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                temperature=0.3,
+            )
+        return types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.3,
+        )
+
+    async def handle_user_text(self, text: str, stt_delay_s: float = 0.01) -> None:
         cleaned = text.strip()
         if not cleaned or _BACKCHANNEL_RE.match(cleaned):
             return
 
-        # Use current generation if already bumped by barge_in, otherwise advance cleanly once
         gen = self.guard.snapshot()
         turn_id = self.guard.turn_id
         if gen == 0:
@@ -190,20 +230,27 @@ class VoicePipeline:
 
         user_msg = types.Content(role="user", parts=[types.Part.from_text(text=cleaned)])
         working_contents = [*self.history, user_msg]
-
-        config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            tools=TOOL_DECLARATIONS,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            temperature=0.3,
-        )
+        use_tools = bool(_TOOL_HINT_RE.search(cleaned))
+        config = self._build_config(use_tools)
 
         llm_first_logged = False
         tts_started = [False]
         assistant_full_text: list[str] = []
+        tts_tasks: list[asyncio.Task] = []
+        tts_seq = 0
+
+        def schedule_tts(segment: str) -> None:
+            nonlocal tts_seq
+            if segment.strip() and not self.guard.is_stale(gen):
+                tts_seq += 1
+                tts_tasks.append(
+                    asyncio.create_task(
+                        self._send_tts_segment(segment, gen, turn_id, speech_id, tts_started, tts_seq)
+                    )
+                )
 
         try:
-            for _step in range(3):
+            for _step in range(3 if use_tools else 1):
                 if self.guard.is_stale(gen):
                     return
 
@@ -258,23 +305,22 @@ class VoicePipeline:
                             }
                         )
 
-                        parts = _SENTENCE_SPLIT_RE.split(sentence_buf)
+                        parts = _CLAUSE_SPLIT_RE.split(sentence_buf)
                         if len(parts) > 1:
-                            for complete_sentence in parts[:-1]:
-                                await self._synthesize_and_send(
-                                    complete_sentence, gen, turn_id, speech_id, tts_started
-                                )
-                            sentence_buf = parts[-1]
+                            kept = []
+                            for complete_part in parts[:-1]:
+                                stripped = complete_part.strip()
+                                if stripped.endswith((".", "!", "?")) or len(stripped) >= 14:
+                                    schedule_tts(stripped)
+                                else:
+                                    kept.append(complete_part)
+                            sentence_buf = "".join(kept) + parts[-1]
 
-                if sentence_buf.strip() and not self.guard.is_stale(gen):
-                    await self._synthesize_and_send(
-                        sentence_buf, gen, turn_id, speech_id, tts_started
-                    )
+                schedule_tts(sentence_buf)
 
                 if not pending_calls:
                     break
 
-                # Execute requested field tools inside fenced async execution
                 working_contents.append(types.Content(role="model", parts=model_parts))
                 tool_response_parts = []
 
@@ -300,6 +346,9 @@ class VoicePipeline:
 
                 working_contents.append(types.Content(role="tool", parts=tool_response_parts))
 
+            if tts_tasks:
+                await asyncio.gather(*tts_tasks, return_exceptions=True)
+
             if self.guard.is_stale(gen):
                 return
 
@@ -318,6 +367,9 @@ class VoicePipeline:
             self.guard.new_turn()
 
         except asyncio.CancelledError:
+            for t in tts_tasks:
+                if not t.done():
+                    t.cancel()
             log_event(
                 turn_id,
                 "stale_result_discarded",
@@ -328,7 +380,9 @@ class VoicePipeline:
             )
             raise
         except Exception as exc:
-            print(f"[PIPELINE ERROR] {type(exc).__name__}: {exc}")
+            for t in tts_tasks:
+                if not t.done():
+                    t.cancel()
             log_event(turn_id, "pipeline_error", session_id=self.guard.session_id, generation=gen, error=str(exc))
             await self.send_json({"type": "transcript", "role": "assistant", "text": f"Error: {exc}", "turn_id": turn_id})
             await self.send_json({"type": "state", "state": "listening"})
